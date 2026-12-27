@@ -63,6 +63,17 @@ Keywords are uppercased by default. Use `--keyword-case lower` or
 Use `--check` in CI or editor hooks to fail when SQL would be reformatted.
 Use `--diff` to print a unified diff without modifying files.
 
+## Test formatted writes
+
+The write tests run `sql-neatfmt --fix` on temporary files, execute both
+versions of the SQL and check the affected rows. SQLite runs by default.
+To include MySQL 8.0 and PostgreSQL 16, run the suite with Docker available.
+The two disposable containers use no host mounts or published ports.
+
+```sh
+SQL_NEATFMT_LIVE=1 uv run python -m unittest discover -s tests
+```
+
 ## Review Corpus
 
 Broader style samples live under `review-cases/{dialect}/`. These are intended

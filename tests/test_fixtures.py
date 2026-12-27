@@ -5,7 +5,6 @@ import io
 import logging
 import pathlib
 import re
-import sqlite3
 import tempfile
 import unittest
 
@@ -80,26 +79,6 @@ class FixtureTests(unittest.TestCase):
 
 
 class CLITests(unittest.TestCase):
-    def test_fix_only_marks_jobs_with_a_second_failure(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            path = pathlib.Path(tmp) / "retry.sql"
-            path.write_text(
-                "UPDATE jobs SET retry = 1 WHERE EXISTS ("
-                "SELECT 1 FROM events WHERE events.job_id = jobs.id AND events.status = 'failed' "
-                "ORDER BY events.id LIMIT 1 OFFSET 1);",
-                encoding="utf-8",
-            )
-            self.assertEqual(0, main(["--dialect", "sqlite", "--fix", str(path)]))
-            db = sqlite3.connect(":memory:")
-            self.addCleanup(db.close)
-            db.executescript(
-                "CREATE TABLE jobs(id, retry); INSERT INTO jobs VALUES (1, 0), (2, 0);"
-                "CREATE TABLE events(id, job_id, status);"
-                "INSERT INTO events VALUES (1, 1, 'failed'), (2, 2, 'failed'), (3, 2, 'failed');"
-            )
-            db.execute(path.read_text(encoding="utf-8"))
-            self.assertEqual([(2,)], db.execute("SELECT id FROM jobs WHERE retry = 1").fetchall())
-
     def test_check_returns_zero_for_formatted_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = pathlib.Path(tmp) / "query.sql"
