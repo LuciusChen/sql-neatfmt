@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Preserve ORDER BY and LIMIT in UPDATE statements so formatting cannot
+  silently drop a row limit.
+- Preserve joins in UPDATE ... FROM and DELETE ... USING, JOIN ... USING
+  predicates, derived table column names, SQLite table aliases and quoted text.
+- Keep WITH, LIMIT and OFFSET in compact queries and ON CONFLICT in
+  INSERT ... SELECT. Pass through row locks and DISTINCT ON unchanged.
+
 ## 0.1.10 - 2026-06-17
 
 - Stop automatically inserting blank lines between formatted SQL statements;

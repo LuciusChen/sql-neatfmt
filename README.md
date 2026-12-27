@@ -113,4 +113,10 @@ Supported initial dialect names follow SQLGlot: `mysql`, `postgres`, `oracle`,
 
 This is intentionally conservative. Parse failures, block comments, and
 templated SQL are returned unchanged rather than risk corrupting the query.
+UPDATE keeps ORDER BY and LIMIT. Joins in UPDATE ... FROM and DELETE ... USING
+retain their conditions. Derived tables keep column aliases such as
+`batch(job_id)`. Compact SELECT layouts keep row limits, and
+INSERT ... SELECT keeps its conflict action. Queries with row locks or
+DISTINCT ON and unsupported top-level UPDATE, DELETE or INSERT clauses
+pass through unchanged.
 Line comments using `--` are supported for common editor formatting cases.

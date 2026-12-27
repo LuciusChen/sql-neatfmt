@@ -585,6 +585,12 @@ def comment_line(comment: LineComment, options: FormatOptions) -> str:
 
 
 def format_statement(statement: exp.Expression, options: FormatOptions) -> str | None:
+    # A partial SELECT can also change which rows an enclosing write affects.
+    for query in statement.find_all(exp.Select):
+        distinct = query.args.get("distinct")
+        if query.args.get("locks") or (distinct and distinct.args.get("on")):
+            return None
+
     if isinstance(statement, exp.Select):
         return format_select(statement, options)
     if isinstance(statement, exp.Union):
@@ -619,7 +625,7 @@ def sql_expr(expression: exp.Expression | None, options: FormatOptions) -> str:
 
 def generated_sql_expr(expression: exp.Expression, options: FormatOptions) -> str:
     sql = expression.sql(dialect=options.dialect, pretty=False, normalize_functions="lower")
-    return clean_generated_sql(case_keywords(sql, "lower"))
+    return case_keywords(sql, "lower")
 
 
 def special_sql(expression: exp.Expression, options: FormatOptions) -> str | None:
@@ -650,12 +656,6 @@ def format_not_like(expression: exp.Expression, options: FormatOptions) -> str |
     sql = f"{sql_expr(expression.this, options)} not like {sql_expr(expression.expression, options)}"
     if escape is not None:
         sql += " escape " + sql_expr(escape, options)
-    return sql
-
-
-def clean_generated_sql(sql: str) -> str:
-    sql = re.sub(r"\bexists\(", "exists (", sql)
-    sql = re.sub(r"\b(un)?pivot\(", r"\1pivot (", sql, flags=re.IGNORECASE)
     return sql
 
 
@@ -838,8 +838,12 @@ def format_binary_operand(expression: exp.Expression, options: FormatOptions) ->
     return generated_sql_expr(expression, options)
 
 
+def needs_full_select(select: exp.Select) -> bool:
+    return any(select.args.get(key) for key in ("with_", "limit", "offset"))
+
+
 def format_parenthesized_select(select: exp.Select, options: FormatOptions) -> str | None:
-    if not select.expressions:
+    if not select.expressions or needs_full_select(select):
         return None
 
     first_prefix = "select distinct " if select.args.get("distinct") else "select "
@@ -890,7 +894,10 @@ def format_exists_subquery(expression: exp.Expression, options: FormatOptions) -
     return "\n".join(["exists " + lines[0], *(" " * len("exists ") + line for line in lines[1:])])
 
 
-def format_relation(expression: exp.Expression, options: FormatOptions) -> str:
+def format_relation(expression: exp.Expression, options: FormatOptions, *, separate_joins: bool = False) -> str:
+    # FROM and USING may store joins on the relation itself.
+    if expression.args.get("joins") and not separate_joins:
+        return sql_expr(expression, options)
     if isinstance(expression, exp.Table):
         base = sql_expr_without(expression, options, "alias", "joins")
         return append_alias(base, expression, options)
@@ -904,7 +911,8 @@ def append_alias(sql: str, expression: exp.Expression, options: FormatOptions) -
     alias = expression.args.get("alias")
     if not alias:
         return sql
-    return f"{sql} {sql_expr(alias.this, options)}"
+    separator = " as " if options.dialect == "sqlite" else " "
+    return sql + separator + sql_expr(alias, options)
 
 
 def case_keywords(sql: str, keyword_case: KeywordCase) -> str:
@@ -964,6 +972,8 @@ def case_keywords(sql: str, keyword_case: KeywordCase) -> str:
                 j += 1
             word = sql[i:j]
             out.append(convert_word(word, j))
+            if word.lower() in {"exists", "pivot", "unpivot"} and sql.startswith("(", j):
+                out.append(" ")
             i = j
             continue
 
@@ -1109,7 +1119,7 @@ def format_with(with_expr: exp.With | None, options: FormatOptions) -> list[str]
 
 
 def maybe_short_select(select: exp.Select, options: FormatOptions) -> str | None:
-    if len(select.expressions) != 1:
+    if len(select.expressions) != 1 or needs_full_select(select):
         return None
     if select.args.get("joins") or select.args.get("group") or select.args.get("having") or select.args.get("order"):
         return None
@@ -1193,9 +1203,7 @@ def format_derived_subquery_relation(
     lines = ["(" + body_lines[0], *body_lines[1:]]
     pivots = expression.args.get("pivots") or []
     pivot_sql = "".join(" " + sql_expr(pivot, options) for pivot in pivots)
-    alias = expression.args.get("alias")
-    alias_sql = " " + sql_expr(alias.this, options) if alias else ""
-    lines[-1] += ")" + pivot_sql + alias_sql
+    lines[-1] += append_alias(")" + pivot_sql, expression, options)
     return "\n".join(lines)
 
 
@@ -1227,6 +1235,8 @@ def format_join(
     inline_single_condition: bool = True,
 ) -> list[str]:
     prefix = " " * indent_spaces
+    if join.args.get("using") or join.args.get("method"):
+        return [prefix + sql_expr(join, options)]
     side = (join.args.get("side") or "").lower()
     kind = (join.args.get("kind") or "join").lower()
     join_keyword = format_join_keyword(side, kind)
@@ -1355,9 +1365,14 @@ def contains_logical(expression: exp.Expression) -> bool:
     return any(isinstance(node, (exp.And, exp.Or)) for node in expression.walk())
 
 
-def format_update(update: exp.Update, options: FormatOptions) -> str:
+def format_update(update: exp.Update, options: FormatOptions) -> str | None:
+    # Never rebuild a partial UPDATE if SQLGlot parsed a clause we cannot emit.
+    supported = {"this", "expressions", "from", "from_", "where", "returning", "order", "limit"}
+    if any(value and key not in supported for key, value in update.args.items()):
+        return None
+
     table = update.this
-    lines = ["update " + format_relation(table, options)]
+    lines = ["update " + format_relation(table, options, separate_joins=True)]
 
     if isinstance(table, exp.Table):
         for join in table.args.get("joins") or []:
@@ -1380,22 +1395,19 @@ def format_update(update: exp.Update, options: FormatOptions) -> str:
         relation = from_expr.this if isinstance(from_expr, exp.From) else from_expr
         lines.append("from " + format_relation(relation, options))
 
-    where = update.args.get("where")
-    if where:
-        lines.extend(format_predicate_clause("where", where.this, options))
-
-    returning = format_returning(update.args.get("returning"), options)
-    if returning:
-        lines.extend(returning)
-
+    lines.extend(format_update_delete_tail(update, options))
     return "\n".join(lines)
 
 
-def format_delete(delete: exp.Delete, options: FormatOptions) -> str:
+def format_delete(delete: exp.Delete, options: FormatOptions) -> str | None:
+    supported = {"this", "tables", "using", "where", "returning", "order", "limit"}
+    if any(value and key not in supported for key, value in delete.args.items()):
+        return None
+
     delete_targets = delete.args.get("tables") or []
     if delete_targets:
         lines = ["delete " + ", ".join(sql_expr(target, options) for target in delete_targets)]
-        lines.append("from " + format_relation(delete.this, options))
+        lines.append("from " + format_relation(delete.this, options, separate_joins=True))
         if isinstance(delete.this, exp.Table):
             for join in delete.this.args.get("joins") or []:
                 lines.extend(format_join(join, options, options.join_indent))
@@ -1412,23 +1424,27 @@ def format_delete(delete: exp.Delete, options: FormatOptions) -> str:
             for index, item in enumerate(rest)
         )
 
-    where = delete.args.get("where")
+    lines.extend(format_update_delete_tail(delete, options))
+    return "\n".join(lines)
+
+
+def format_update_delete_tail(statement: exp.Update | exp.Delete, options: FormatOptions) -> list[str]:
+    lines: list[str] = []
+    where = statement.args.get("where")
     if where:
         lines.extend(format_predicate_clause("where", where.this, options))
-    returning = format_returning(delete.args.get("returning"), options)
-    if returning:
-        lines.extend(returning)
+    lines.extend(format_returning(statement.args.get("returning"), options))
 
-    order = delete.args.get("order")
+    order = statement.args.get("order")
     if order:
         order_sql = sql_expr(order, options)
         lines.append(order_sql if order_sql.startswith("order by ") else "order by " + order_sql)
 
-    limit = delete.args.get("limit")
+    limit = statement.args.get("limit")
     if limit:
         lines.append(sql_expr(limit, options))
 
-    return "\n".join(lines)
+    return lines
 
 
 def format_merge(merge: exp.Merge, options: FormatOptions) -> str:
@@ -1460,17 +1476,15 @@ def format_merge_using(using: exp.Expression, options: FormatOptions) -> list[st
         lines = ["using (" + body_lines[0]]
         lines.extend(" " * len("using (") + line for line in body_lines[1:])
 
-        alias = using.args.get("alias")
-        if alias:
-            lines[-1] += ") " + sql_expr(alias.this, options)
-        else:
-            lines[-1] += ")"
+        lines[-1] += append_alias(")", using, options)
         return lines
 
     return ["using " + format_relation(using, options)]
 
 
 def format_inline_select(select: exp.Select, options: FormatOptions) -> list[str]:
+    if needs_full_select(select):
+        return format_select(select, options).splitlines()
     lines: list[str] = []
     expressions = list(select.expressions)
     first_prefix = "select distinct " if select.args.get("distinct") else "select "
@@ -1610,37 +1624,23 @@ def indent_lines(lines: list[str], spaces: int) -> list[str]:
     return [prefix + line if line else line for line in lines]
 
 
-def format_insert(insert: exp.Insert, options: FormatOptions) -> str:
-    target = sql_expr(insert.this, options)
+def format_insert(insert: exp.Insert, options: FormatOptions) -> str | None:
     source = insert.args.get("expression")
+    if isinstance(source, (exp.Select, exp.Values)):
+        supported = {"this", "expression", "conflict", "returning"}
+        if any(value and key not in supported for key, value in insert.args.items()):
+            return None
+
     if isinstance(source, exp.Select):
-        lines = ["insert into " + target]
-        lines.append(format_select(source, options))
-        returning = format_returning(insert.args.get("returning"), options)
-        if returning:
-            lines.extend(returning)
-        return "\n".join(lines)
-
-    if isinstance(source, exp.Values):
-        formatted = format_values_insert(insert, source, options)
-        if formatted is not None:
-            return formatted
-
-    sql = sql_expr(insert, options)
-    return format_sqlglot_lines(sql, options)
-
-
-def format_values_insert(insert: exp.Insert, values: exp.Values, options: FormatOptions) -> str | None:
-    sql = sql_expr(insert, options)
-    if len(sql) <= options.short_query_max_width:
-        return sql
-
-    tuples = list(values.expressions)
-    if not tuples:
-        return sql
-
-    lines = ["insert into " + format_insert_target(insert.this, options)]
-    lines.extend(format_values_lines(tuples, options))
+        lines = ["insert into " + sql_expr(insert.this, options), format_select(source, options)]
+    elif isinstance(source, exp.Values):
+        sql = sql_expr(insert, options)
+        if len(sql) <= options.short_query_max_width or not source.expressions:
+            return sql
+        lines = ["insert into " + format_insert_target(insert.this, options)]
+        lines.extend(format_values_lines(source.expressions, options))
+    else:
+        return format_sqlglot_lines(sql_expr(insert, options), options)
 
     conflict = insert.args.get("conflict")
     if conflict:
