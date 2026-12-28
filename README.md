@@ -63,6 +63,17 @@ Keywords are uppercased by default. Use `--keyword-case lower` or
 Use `--check` in CI or editor hooks to fail when SQL would be reformatted.
 Use `--diff` to print a unified diff without modifying files.
 
+## Test formatted writes
+
+The write tests run `sql-neatfmt --fix` on temporary files, execute both
+versions of the SQL and check the affected rows. SQLite runs by default.
+To include MySQL 8.0 and PostgreSQL 16, run the suite with Docker available.
+The two disposable containers use no host mounts or published ports.
+
+```sh
+SQL_NEATFMT_LIVE=1 uv run python -m unittest discover -s tests
+```
+
 ## Review Corpus
 
 Broader style samples live under `review-cases/{dialect}/`. These are intended
@@ -113,4 +124,10 @@ Supported initial dialect names follow SQLGlot: `mysql`, `postgres`, `oracle`,
 
 This is intentionally conservative. Parse failures, block comments, and
 templated SQL are returned unchanged rather than risk corrupting the query.
+UPDATE keeps ORDER BY and LIMIT. Joins in UPDATE ... FROM and DELETE ... USING
+retain their conditions. Derived tables keep column aliases such as
+`batch(job_id)`. Compact SELECT layouts keep row limits, and
+INSERT ... SELECT keeps its conflict action. Queries with row locks or
+DISTINCT ON and unsupported top-level UPDATE, DELETE or INSERT clauses
+pass through unchanged.
 Line comments using `--` are supported for common editor formatting cases.

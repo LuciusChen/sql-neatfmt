@@ -1,0 +1,7 @@
+INSERT INTO archived_jobs (id)
+SELECT id
+FROM jobs
+WHERE done = 0
+ORDER BY id
+LIMIT 2
+ON CONFLICT(id) DO NOTHING;

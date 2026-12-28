@@ -32,4 +32,6 @@ jobs:
         run: uv sync --locked
 
       - name: Run tests
+        env:
+          SQL_NEATFMT_LIVE: ${{ matrix.python-version == '3.13' && '1' || '0' }}
         run: uv run python -m unittest discover -s tests
